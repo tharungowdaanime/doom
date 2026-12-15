@@ -9,6 +9,8 @@
 #define SCREEN_H 600
 #define MAP_W 12
 #define MAP_H 12
+#define TEX_SIZE 64
+#define NUM_TEXTURES 3
 
 typedef struct{
     float x;
@@ -21,14 +23,16 @@ typedef struct{
 
 typedef struct {
     bool running;
-    uint32_t framebuffer[SCREEN_W*SCREEN_H];
-    int map[MAP_W*MAP_H];
+    bool view_3d;
+    uint32_t framebuffer[SCREEN_W * SCREEN_H];
+    uint32_t textures[NUM_TEXTURES][TEX_SIZE * TEX_SIZE];
+    int map[MAP_W * MAP_H];
     Player player;
 } Game;
 
 void game_init(Game *game);
 void game_update(Game *gmae,float dt,const bool *keys);
-void game_render_debug_2d(Game *game);
+void game_render(Game *game);
 
 
 

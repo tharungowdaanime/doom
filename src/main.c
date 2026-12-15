@@ -60,6 +60,9 @@ int main(void) {
                 if (sc == SDL_SCANCODE_D) keys[3] = pressed;
                 if (sc == SDL_SCANCODE_LEFT) keys[4] = pressed;
                 if (sc == SDL_SCANCODE_RIGHT) keys[5] = pressed;
+                if(event.type == SDL_EVENT_KEY_DOWN && sc == SDL_SCANCODE_TAB){
+                    game.view_3d = !game.view_3d; 
+                }
             }
         }
 
@@ -68,7 +71,7 @@ int main(void) {
         last_counter = now;
 
         game_update(&game, dt, keys);
-        game_render_debug_2d(&game);
+        game_render(&game);
 
         SDL_UpdateTexture(texture, NULL, game.framebuffer, SCREEN_W * (int)sizeof(uint32_t));
         SDL_RenderClear(renderer);

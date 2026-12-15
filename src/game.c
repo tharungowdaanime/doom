@@ -51,10 +51,43 @@ static void draw_rect(Game *game, int rx, int ry, int rw, int rh, uint32_t argb)
     }
 }
 
+static uint32_t shade_argb(uint32_t argb, float factor){
+    if(factor<0.0f){factor = 0.0f;}
+    if(factor>1.0f){factor = 1.0f;}
+    uint32_t a = (argb >> 24) & 0xFFu;
+    uint32_t r = (uint32_t)(((argb>>16) & 0xFFu)*factor);
+    uint32_t g = (uint32_t)(((argb>>8) & 0xFFu)*factor);
+    uint32_t b = (uint32_t)(((argb) & 0xFFu)*factor);
+    return (a<<24)|(r<<16)|(g<<8)|b;
+
+}
+
+static void generate_texture(Game *game){
+    for(int y = 0;y<TEX_SIZE;y++){
+        for(int x = 0;x<TEX_SIZE;x++){
+            int row= y/16;
+            int brick_x = (x+(row%2)*16)%32;
+            bool mortar = (y%16==0)||(brick_x==0);
+            game->textures[0][y*TEX_SIZE+x] = mortar ? 0xFF2B303A : 0xFF7A869A;
+            bool trim = (x < 3 || x >= TEX_SIZE - 3 || y < 3 || y >= TEX_SIZE - 3);
+            game->textures[1][y * TEX_SIZE + x] = trim ? 0xFF5A1E1E : 0xFFA63A3A;
+
+            bool check = (((x / 8) + (y / 8)) % 2) == 0;
+            game->textures[2][y * TEX_SIZE + x] = check ? 0xFF38BDF8 : 0xFF1E293B;
+
+        }
+
+    }
+}
+
+
+
 void game_init(Game *game) {
     memset(game, 0, sizeof(*game));
     game->running = true;
     memcpy(game->map, INITIAL_MAP, sizeof(INITIAL_MAP));
+    generate_texture(game);
+    game->view_3d=true;
     game->player.x = 2.5f;
     game->player.y = 2.5f;
     game->player.angle = 0.0f;
@@ -106,7 +139,118 @@ void game_update(Game *game, float dt, const bool *keys) {
     }
 }
 
-void game_render_debug_2d(Game *game) {
+static void render_raycast_3d(Game *game) {
+    for (int y = 0; y < SCREEN_H / 2; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+            game->framebuffer[y * SCREEN_W + x] = 0xFF1E222A;
+        }
+    }
+    for (int y = SCREEN_H / 2; y < SCREEN_H; y++) {
+        for (int x = 0; x < SCREEN_W; x++) {
+            game->framebuffer[y * SCREEN_W + x] = 0xFF2D3139;
+        }
+    }
+
+    float dir_x = cosf(game->player.angle);
+    float dir_y = sinf(game->player.angle);
+    float plane_k = 0.66f;
+    float plane_x = -dir_y * plane_k;
+    float plane_y = dir_x * plane_k;
+
+    for (int x = 0; x < SCREEN_W; x++) {
+        float camera_x = 2.0f * (float)x / (float)SCREEN_W - 1.0f;
+        float ray_dir_x = dir_x + plane_x * camera_x;
+        float ray_dir_y = dir_y + plane_y * camera_x;
+
+        int map_x = (int)game->player.x;
+        int map_y = (int)game->player.y;
+
+        float delta_dist_x = (fabsf(ray_dir_x) < 1e-6f) ? 1e30f : fabsf(1.0f / ray_dir_x);
+        float delta_dist_y = (fabsf(ray_dir_y) < 1e-6f) ? 1e30f : fabsf(1.0f / ray_dir_y);
+
+        int step_x, step_y;
+        float side_dist_x, side_dist_y;
+
+        if (ray_dir_x < 0.0f) {
+            step_x = -1;
+            side_dist_x = (game->player.x - (float)map_x) * delta_dist_x;
+        } else {
+            step_x = 1;
+            side_dist_x = ((float)map_x + 1.0f - game->player.x) * delta_dist_x;
+        }
+
+        if (ray_dir_y < 0.0f) {
+            step_y = -1;
+            side_dist_y = (game->player.y - (float)map_y) * delta_dist_y;
+        } else {
+            step_y = 1;
+            side_dist_y = ((float)map_y + 1.0f - game->player.y) * delta_dist_y;
+        }
+
+        int hit = 0;
+        int side = 0; /* 0 = X-side hit, 1 = Y-side hit */
+
+        while (hit == 0) {
+            if (side_dist_x < side_dist_y) {
+                side_dist_x += delta_dist_x;
+                map_x += step_x;
+                side = 0;
+            } else {
+                side_dist_y += delta_dist_y;
+                map_y += step_y;
+                side = 1;
+            }
+
+            if (map_x < 0 || map_x >= MAP_W || map_y < 0 || map_y >= MAP_H) {
+                hit = 1;
+            } else if (game->map[map_y * MAP_W + map_x] > 0) {
+                hit = game->map[map_y * MAP_W + map_x];
+            }
+        }
+
+        float perp_wall_dist = (side == 0)
+            ? (side_dist_x - delta_dist_x)
+            : (side_dist_y - delta_dist_y);
+        if (perp_wall_dist < 0.05f) {
+            perp_wall_dist = 0.05f;
+        }
+
+        int line_height = (int)((float)SCREEN_H / perp_wall_dist);
+        int draw_start = -line_height / 2 + SCREEN_H / 2;
+        int draw_end = line_height / 2 + SCREEN_H / 2;
+        if (draw_start < 0) draw_start = 0;
+        if (draw_end >= SCREEN_H) draw_end = SCREEN_H - 1;
+
+        float wall_x = (side == 0)
+            ? (game->player.y + perp_wall_dist * ray_dir_y)
+            : (game->player.x + perp_wall_dist * ray_dir_x);
+        wall_x -= floorf(wall_x);
+
+        int tex_x = (int)(wall_x * (float)TEX_SIZE);
+        if (tex_x < 0) tex_x = 0;
+        if (tex_x >= TEX_SIZE) tex_x = TEX_SIZE - 1;
+        if ((side == 0 && ray_dir_x > 0.0f) || (side == 1 && ray_dir_y < 0.0f)) {
+            tex_x = TEX_SIZE - tex_x - 1;
+        }
+
+        int tex_id = (hit - 1) % NUM_TEXTURES;
+        float step = (float)TEX_SIZE / (float)line_height;
+        float tex_pos = ((float)draw_start - (float)SCREEN_H / 2.0f + (float)line_height / 2.0f) * step;
+        float shade = (side == 1) ? 0.72f : 1.0f;
+
+        for (int y = draw_start; y <= draw_end; y++) {
+            int tex_y = (int)tex_pos;
+            if (tex_y < 0) tex_y = 0;
+            if (tex_y >= TEX_SIZE) tex_y = TEX_SIZE - 1;
+            tex_pos += step;
+
+            uint32_t color = shade_argb(game->textures[tex_id][tex_y * TEX_SIZE + tex_x], shade);
+            put_pixel(game, x, y, color);
+        }
+    }
+}
+
+static void render_debug_2d(Game *game) {
     const int tile = 44;
     const int ox = 40;
     const int oy = 40;
@@ -131,5 +275,13 @@ void game_render_debug_2d(Game *game) {
         int lx = px + (int)(cosf(game->player.angle) * i);
         int ly = py + (int)(sinf(game->player.angle) * i);
         put_pixel(game, lx, ly, 0xFF38BDF8);
+    }
+}
+
+void game_render(Game *game) {
+    if (game->view_3d) {
+        render_raycast_3d(game);
+    } else {
+        render_debug_2d(game);
     }
 }
