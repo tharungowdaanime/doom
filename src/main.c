@@ -8,7 +8,7 @@ int main(void) {
         return 1;
     }
 
-    SDL_Window *window = SDL_CreateWindow("Doom Raycaster - Phase 1", SCREEN_W, SCREEN_H, 0);
+    SDL_Window *window = SDL_CreateWindow("Doom Raycaster - Phase 4", SCREEN_W, SCREEN_H, 0);
     if (!window) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
@@ -46,6 +46,7 @@ int main(void) {
     double freq = (double)SDL_GetPerformanceFrequency();
 
     while (game.running) {
+        bool fire_pressed = false;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
@@ -60,9 +61,8 @@ int main(void) {
                 if (sc == SDL_SCANCODE_D) keys[3] = pressed;
                 if (sc == SDL_SCANCODE_LEFT) keys[4] = pressed;
                 if (sc == SDL_SCANCODE_RIGHT) keys[5] = pressed;
-                if(event.type == SDL_EVENT_KEY_DOWN && sc == SDL_SCANCODE_TAB){
-                    game.view_3d = !game.view_3d; 
-                }
+                if (pressed && sc == SDL_SCANCODE_TAB) game.view_3d = !game.view_3d;
+                if (pressed && sc == SDL_SCANCODE_SPACE) fire_pressed = true;
             }
         }
 
@@ -70,7 +70,7 @@ int main(void) {
         float dt = (float)((double)(now - last_counter) / freq);
         last_counter = now;
 
-        game_update(&game, dt, keys);
+        game_update(&game, dt, keys, fire_pressed);
         game_render(&game);
 
         SDL_UpdateTexture(texture, NULL, game.framebuffer, SCREEN_W * (int)sizeof(uint32_t));
