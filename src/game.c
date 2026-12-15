@@ -139,15 +139,37 @@ void game_update(Game *game, float dt, const bool *keys) {
     }
 }
 
+static float distance_light(float dist) {
+    float light = 1.0f / (1.0f + dist * dist * 0.045f);
+    if (light < 0.14f) light = 0.14f;
+    if (light > 1.0f) light = 1.0f;
+    return light;
+}
+
 static void render_raycast_3d(Game *game) {
-    for (int y = 0; y < SCREEN_H / 2; y++) {
-        for (int x = 0; x < SCREEN_W; x++) {
-            game->framebuffer[y * SCREEN_W + x] = 0xFF1E222A;
-        }
-    }
-    for (int y = SCREEN_H / 2; y < SCREEN_H; y++) {
-        for (int x = 0; x < SCREEN_W; x++) {
-            game->framebuffer[y * SCREEN_W + x] = 0xFF2D3139;
+    const int half_h = SCREEN_H / 2;
+
+    /* Ceiling and floor shaded by distance from horizon */
+    for (int y = 0; y < SCREEN_H; y++) {
+        float row_dist = 10.0f;
+        if (y < half_h) {
+            int dy_pix = half_h - y;
+            if (dy_pix > 0) {
+                row_dist = (0.5f * (float)SCREEN_H) / (float)dy_pix;
+            }
+            uint32_t ceil_col = shade_argb(0xFF283044, distance_light(row_dist));
+            for (int x = 0; x < SCREEN_W; x++) {
+                game->framebuffer[y * SCREEN_W + x] = ceil_col;
+            }
+        } else {
+            int dy_pix = y - half_h;
+            if (dy_pix > 0) {
+                row_dist = (0.5f * (float)SCREEN_H) / (float)dy_pix;
+            }
+            uint32_t floor_col = shade_argb(0xFF3A3F4B, distance_light(row_dist));
+            for (int x = 0; x < SCREEN_W; x++) {
+                game->framebuffer[y * SCREEN_W + x] = floor_col;
+            }
         }
     }
 
@@ -188,7 +210,7 @@ static void render_raycast_3d(Game *game) {
         }
 
         int hit = 0;
-        int side = 0; /* 0 = X-side hit, 1 = Y-side hit */
+        int side = 0;
 
         while (hit == 0) {
             if (side_dist_x < side_dist_y) {
@@ -215,9 +237,12 @@ static void render_raycast_3d(Game *game) {
             perp_wall_dist = 0.05f;
         }
 
+        /* Save depth for column x (used by Phase 4 sprite occlusion) */
+        game->zbuffer[x] = perp_wall_dist;
+
         int line_height = (int)((float)SCREEN_H / perp_wall_dist);
-        int draw_start = -line_height / 2 + SCREEN_H / 2;
-        int draw_end = line_height / 2 + SCREEN_H / 2;
+        int draw_start = -line_height / 2 + half_h;
+        int draw_end = line_height / 2 + half_h;
         if (draw_start < 0) draw_start = 0;
         if (draw_end >= SCREEN_H) draw_end = SCREEN_H - 1;
 
@@ -235,8 +260,9 @@ static void render_raycast_3d(Game *game) {
 
         int tex_id = (hit - 1) % NUM_TEXTURES;
         float step = (float)TEX_SIZE / (float)line_height;
-        float tex_pos = ((float)draw_start - (float)SCREEN_H / 2.0f + (float)line_height / 2.0f) * step;
-        float shade = (side == 1) ? 0.72f : 1.0f;
+        float tex_pos = ((float)draw_start - (float)half_h + (float)line_height / 2.0f) * step;
+        float side_factor = (side == 1) ? 0.78f : 1.0f;
+        float shade = side_factor * distance_light(perp_wall_dist);
 
         for (int y = draw_start; y <= draw_end; y++) {
             int tex_y = (int)tex_pos;
