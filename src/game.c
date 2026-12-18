@@ -1,21 +1,23 @@
 #include "game.h"
+#include "audio.h"
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #define TWO_PI 6.283185307179586f
 
-static const int INITIAL_MAP[MAP_W * MAP_H] = {
+static const int FALLBACK_MAP[MAP_W * MAP_H] = {
     1,1,1,1,1,1,1,1,1,1,1,1,
-    1,0,0,0,0,0,0,0,0,0,0,1,
-    1,0,0,1,1,0,0,0,1,0,0,1,
-    1,0,0,1,0,0,0,0,1,0,0,1,
-    1,0,0,0,0,0,2,0,0,0,0,1,
+    1,0,0,0,1,0,0,0,0,0,0,1,
+    1,0,0,0,3,0,0,1,1,0,0,1,
+    1,0,0,0,1,0,0,1,0,0,0,1,
+    1,1,3,1,1,0,0,0,0,2,0,1,
     1,0,0,0,0,0,0,0,0,0,0,1,
     1,0,1,0,0,0,0,0,0,1,0,1,
     1,0,1,0,0,0,0,0,0,0,0,1,
-    1,0,0,0,0,0,0,0,0,0,0,1,
-    1,0,0,0,0,1,1,0,0,0,0,1,
-    1,0,0,0,0,0,0,0,0,0,0,1,
+    1,0,0,0,0,0,3,1,1,1,1,1,
+    1,0,0,0,0,0,1,0,0,0,0,1,
+    1,0,0,0,0,0,1,0,0,0,0,1,
     1,1,1,1,1,1,1,1,1,1,1,1
 };
 
@@ -25,11 +27,32 @@ static float wrap_angle(float a) {
     return a;
 }
 
-static bool is_wall(const Game *game, int gx, int gy) {
+static bool is_solid(const Game *game, int gx, int gy) {
     if (gx < 0 || gy < 0 || gx >= MAP_W || gy >= MAP_H) {
         return true;
     }
-    return game->map[gy * MAP_W + gx] != 0;
+    int idx = gy * MAP_W + gx;
+    int cell = game->map[idx];
+    if (cell == 0) return false;
+    if (cell == 3 && game->door_open[idx]) return false;
+    return true;
+}
+
+static bool has_line_of_sight(const Game *game, float x0, float y0, float x1, float y1) {
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float dist = sqrtf(dx * dx + dy * dy);
+    int steps = (int)(dist * 16.0f) + 1;
+
+    for (int i = 1; i < steps; i++) {
+        float t = (float)i / (float)steps;
+        int gx = (int)(x0 + dx * t);
+        int gy = (int)(y0 + dy * t);
+        if (is_solid(game, gx, gy)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void put_pixel(Game *game, int x, int y, uint32_t argb) {
@@ -75,39 +98,119 @@ static void generate_textures(Game *game) {
             bool trim = (x < 3 || x >= TEX_SIZE - 3 || y < 3 || y >= TEX_SIZE - 3);
             game->textures[1][y * TEX_SIZE + x] = trim ? 0xFF5A1E1E : 0xFFA63A3A;
 
+            bool frame = (x < 5 || x >= TEX_SIZE - 5 || y < 4);
+            bool seam = (x == TEX_SIZE / 2 - 1 || x == TEX_SIZE / 2);
+            bool stripe = (y > TEX_SIZE - 14) && (((x + y) / 6) % 2 == 0);
+            if (frame || seam) {
+                game->textures[2][y * TEX_SIZE + x] = 0xFF1F2937;
+            } else if (stripe) {
+                game->textures[2][y * TEX_SIZE + x] = 0xFFEAB308;
+            } else {
+                game->textures[2][y * TEX_SIZE + x] = 0xFF64748B;
+            }
+
             bool check = (((x / 8) + (y / 8)) % 2) == 0;
-            game->textures[2][y * TEX_SIZE + x] = check ? 0xFF38BDF8 : 0xFF1E293B;
+            game->textures[3][y * TEX_SIZE + x] = check ? 0xFF38BDF8 : 0xFF1E293B;
         }
     }
 }
 
-static void init_sprites(Game *game) {
-    game->sprite_count = 4;
+static void add_sprite(Game *game, float x, float y, SpriteKind kind) {
+    if (game->sprite_count >= MAX_SPRITES) return;
+    game->sprites[game->sprite_count++] = (Sprite){
+        .x = x,
+        .y = y,
+        .kind = kind,
+        .hp = (kind == SPRITE_ENEMY) ? 3 : 0,
+        .alive = true,
+        .anim_timer = 0.0f
+    };
+}
 
-    game->sprites[0] = (Sprite){ .x = 7.5f, .y = 2.5f, .kind = SPRITE_ENEMY, .hp = 3, .alive = true, .anim_timer = 0.0f };
-    game->sprites[1] = (Sprite){ .x = 8.5f, .y = 7.5f, .kind = SPRITE_ENEMY, .hp = 3, .alive = true, .anim_timer = 1.2f };
-    game->sprites[2] = (Sprite){ .x = 4.5f, .y = 2.5f, .kind = SPRITE_PICKUP, .hp = 0, .alive = true, .anim_timer = 0.0f };
-    game->sprites[3] = (Sprite){ .x = 3.5f, .y = 6.5f, .kind = SPRITE_PICKUP, .hp = 0, .alive = true, .anim_timer = 0.6f };
+bool game_load_map(Game *game, const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+
+    memset(game->door_open, 0, sizeof(game->door_open));
+    game->sprite_count = 0;
+
+    char line[128];
+    int gy = 0;
+    while (gy < MAP_H && fgets(line, sizeof(line), fp)) {
+        int gx = 0;
+        for (int i = 0; line[i] != '\0' && gx < MAP_W; i++) {
+            char c = line[i];
+            if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+
+            int idx = gy * MAP_W + gx;
+            if (c >= '1' && c <= '3') {
+                game->map[idx] = c - '0';
+            } else {
+                game->map[idx] = 0;
+                if (c == '@') {
+                    game->player.x = (float)gx + 0.5f;
+                    game->player.y = (float)gy + 0.5f;
+                } else if (c == 'E') {
+                    add_sprite(game, (float)gx + 0.5f, (float)gy + 0.5f, SPRITE_ENEMY);
+                } else if (c == 'P') {
+                    add_sprite(game, (float)gx + 0.5f, (float)gy + 0.5f, SPRITE_PICKUP);
+                }
+            }
+            gx++;
+        }
+        if (gx > 0) {
+            gy++;
+        }
+    }
+
+    fclose(fp);
+    return gy == MAP_H;
 }
 
 void game_init(Game *game) {
     memset(game, 0, sizeof(*game));
     game->running = true;
     game->view_3d = true;
-    memcpy(game->map, INITIAL_MAP, sizeof(INITIAL_MAP));
     generate_textures(game);
-    init_sprites(game);
 
-    game->player.x = 2.5f;
-    game->player.y = 2.5f;
+    game->player.x = 1.5f;
+    game->player.y = 1.5f;
     game->player.angle = 0.0f;
     game->player.move_speed = 3.5f;
     game->player.rot_speed = 2.4f;
     game->player.hp = 100;
     game->player.ammo = 24;
-    game->player.fire_cooldown = 0.0f;
-    game->player.recoil = 0.0f;
-    game->player.bob_phase = 0.0f;
+
+    if (!game_load_map(game, "levels/map1.txt")) {
+        memcpy(game->map, FALLBACK_MAP, sizeof(FALLBACK_MAP));
+        add_sprite(game, 9.5f, 1.5f, SPRITE_ENEMY);
+        add_sprite(game, 9.5f, 9.5f, SPRITE_ENEMY);
+        add_sprite(game, 4.5f, 6.5f, SPRITE_PICKUP);
+        add_sprite(game, 7.5f, 9.5f, SPRITE_PICKUP);
+    }
+}
+
+static void toggle_door_in_front(Game *game) {
+    float dir_x = cosf(game->player.angle);
+    float dir_y = sinf(game->player.angle);
+
+    for (float step = 0.6f; step <= 1.7f; step += 0.35f) {
+        int gx = (int)(game->player.x + dir_x * step);
+        int gy = (int)(game->player.y + dir_y * step);
+        if (gx < 0 || gy < 0 || gx >= MAP_W || gy >= MAP_H) continue;
+
+        int idx = gy * MAP_W + gx;
+        if (game->map[idx] == 3) {
+            if (game->door_open[idx] && (int)game->player.x == gx && (int)game->player.y == gy) {
+                return;
+            }
+            game->door_open[idx] = !game->door_open[idx];
+            audio_play(SFX_DOOR);
+            return;
+        }
+    }
 }
 
 static void fire_weapon(Game *game) {
@@ -118,6 +221,7 @@ static void fire_weapon(Game *game) {
     game->player.ammo--;
     game->player.fire_cooldown = 0.25f;
     game->player.recoil = 1.0f;
+    audio_play(SFX_SHOOT);
 
     float dir_x = cosf(game->player.angle);
     float dir_y = sinf(game->player.angle);
@@ -136,9 +240,10 @@ static void fire_weapon(Game *game) {
         if (dist < 0.2f || dist > best_dist) {
             continue;
         }
+
         float dot = (vx / dist) * dir_x + (vy / dist) * dir_y;
-        /* Aim cone: ~10 degrees off center */
-        if (dot > 0.985f && dist < game->zbuffer[SCREEN_W / 2]) {
+        if (dot > 0.975f && dist < game->zbuffer[SCREEN_W / 2] &&
+            has_line_of_sight(game, game->player.x, game->player.y, s->x, s->y)) {
             best_dist = dist;
             best_idx = i;
         }
@@ -146,16 +251,28 @@ static void fire_weapon(Game *game) {
 
     if (best_idx >= 0) {
         game->sprites[best_idx].hp--;
+        audio_play(SFX_HIT);
         if (game->sprites[best_idx].hp <= 0) {
             game->sprites[best_idx].alive = false;
         }
     }
 }
 
-void game_update(Game *game, float dt, const bool *keys, bool fire_pressed) {
+void game_turn(Game *game, float delta_angle) {
+    if (game->game_over || game->victory) {
+        return;
+    }
+    game->player.angle = wrap_angle(game->player.angle + delta_angle);
+}
+
+void game_update(Game *game, float dt, const bool *keys, bool fire_pressed, bool interact_pressed) {
     if (dt > 0.05f) {
         dt = 0.05f;
     }
+    if (game->game_over || game->victory) {
+        return;
+    }
+
     enum { K_W, K_S, K_A, K_D, K_LEFT, K_RIGHT };
 
     if (game->player.fire_cooldown > 0.0f) {
@@ -165,6 +282,10 @@ void game_update(Game *game, float dt, const bool *keys, bool fire_pressed) {
     if (game->player.recoil > 0.0f) {
         game->player.recoil -= dt * 5.0f;
         if (game->player.recoil < 0.0f) game->player.recoil = 0.0f;
+    }
+    if (game->player.damage_flash > 0.0f) {
+        game->player.damage_flash -= dt * 2.5f;
+        if (game->player.damage_flash < 0.0f) game->player.damage_flash = 0.0f;
     }
 
     if (keys[K_LEFT]) {
@@ -195,20 +316,23 @@ void game_update(Game *game, float dt, const bool *keys, bool fire_pressed) {
     }
 
     float next_x = game->player.x + move_x;
-    if (!is_wall(game, (int)next_x, (int)game->player.y)) {
+    if (!is_solid(game, (int)next_x, (int)game->player.y)) {
         game->player.x = next_x;
     }
 
     float next_y = game->player.y + move_y;
-    if (!is_wall(game, (int)game->player.x, (int)next_y)) {
+    if (!is_solid(game, (int)game->player.x, (int)next_y)) {
         game->player.y = next_y;
     }
 
+    if (interact_pressed) {
+        toggle_door_in_front(game);
+    }
     if (fire_pressed) {
         fire_weapon(game);
     }
 
-    /* Update sprites: pickups collect on touch, enemies drift slowly toward player if visible range */
+    int enemies_alive = 0;
     for (int i = 0; i < game->sprite_count; i++) {
         Sprite *s = &game->sprites[i];
         if (!s->alive) continue;
@@ -218,23 +342,123 @@ void game_update(Game *game, float dt, const bool *keys, bool fire_pressed) {
         float to_py = game->player.y - s->y;
         float dist = sqrtf(to_px * to_px + to_py * to_py);
 
-        if (s->kind == SPRITE_PICKUP && dist < 0.65f) {
-            s->alive = false;
-            game->player.ammo += 12;
-            if (game->player.hp < 100) {
-                game->player.hp += 15;
+        if (s->kind == SPRITE_PICKUP) {
+            if (dist < 0.65f) {
+                s->alive = false;
+                audio_play(SFX_PICKUP);
+                game->player.ammo += 12;
+                game->player.hp += 20;
                 if (game->player.hp > 100) game->player.hp = 100;
             }
-        } else if (s->kind == SPRITE_ENEMY && dist > 1.0f && dist < 6.5f) {
-            float step_speed = 1.0f * dt;
-            float sx = s->x + (to_px / dist) * step_speed;
-            float sy = s->y + (to_py / dist) * step_speed;
-            if (!is_wall(game, (int)sx, (int)s->y)) s->x = sx;
-            if (!is_wall(game, (int)s->x, (int)sy)) s->y = sy;
+        } else if (s->kind == SPRITE_ENEMY) {
+            enemies_alive++;
+            bool can_see = has_line_of_sight(game, s->x, s->y, game->player.x, game->player.y);
+            if (can_see && dist > 0.85f && dist < 6.0f) {
+                float step_speed = 1.15f * dt;
+                float sx = s->x + (to_px / dist) * step_speed;
+                float sy = s->y + (to_py / dist) * step_speed;
+                if (!is_solid(game, (int)sx, (int)s->y)) s->x = sx;
+                if (!is_solid(game, (int)s->x, (int)sy)) s->y = sy;
+            } else if (can_see && dist <= 0.85f && s->anim_timer >= 0.9f) {
+                s->anim_timer = 0.0f;
+                game->player.hp -= 12;
+                game->player.damage_flash = 1.0f;
+                audio_play(SFX_HIT);
+                if (game->player.hp <= 0) {
+                    game->player.hp = 0;
+                    game->game_over = true;
+                }
+            }
+        }
+    }
+
+    if (enemies_alive == 0 && !game->game_over) {
+        game->victory = true;
+    }
+}
+
+static uint8_t glyph_5x7(char c) {
+    return 0;
+}
+
+static const uint8_t *get_glyph(char c) {
+    static const uint8_t A[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};
+    static const uint8_t C[7] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};
+    static const uint8_t E[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};
+    static const uint8_t G[7] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};
+    static const uint8_t I[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x1F};
+    static const uint8_t M[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
+    static const uint8_t O[7] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};
+    static const uint8_t P[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
+    static const uint8_t R[7] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};
+    static const uint8_t S[7] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};
+    static const uint8_t T[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04};
+    static const uint8_t V[7] = {0x11,0x11,0x11,0x11,0x11,0x0A,0x04};
+    static const uint8_t Y[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04};
+    static const uint8_t SP[7] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+
+    (void)glyph_5x7;
+    switch (c) {
+        case 'A': return A;
+        case 'C': return C;
+        case 'E': return E;
+        case 'G': return G;
+        case 'I': return I;
+        case 'M': return M;
+        case 'O': return O;
+        case 'P': return P;
+        case 'R': return R;
+        case 'S': return S;
+        case 'T': return T;
+        case 'V': return V;
+        case 'Y': return Y;
+        default:  return SP;
+    }
+}
+
+static void draw_text(Game *game, int x, int y, const char *text, int scale, uint32_t color) {
+    int len = (int)strlen(text);
+    int char_w = 6 * scale;
+    int start_x = x - (len * char_w) / 2;
+
+    for (int i = 0; i < len; i++) {
+        const uint8_t *g = get_glyph(text[i]);
+        int cx = start_x + i * char_w;
+        for (int row = 0; row < 7; row++) {
+            for (int col = 0; col < 5; col++) {
+                if (g[row] & (1u << (4 - col))) {
+                    draw_rect(game, cx + col * scale, y + row * scale, scale, scale, color);
+                }
+            }
         }
     }
 }
 
+
+static void render_hud(Game *game) {
+    if (game->victory || game->game_over) {
+        for (int i = 0; i < SCREEN_W * SCREEN_H; i++) {
+            game->framebuffer[i] = 0xFF000000;
+        }
+        if (game->victory) {
+            draw_text(game, SCREEN_W / 2, SCREEN_H / 2 - 56, "VICTORY", 8, 0xFF22C55E);
+        } else {
+            draw_text(game, SCREEN_W / 2, SCREEN_H / 2 - 56, "GAME OVER", 8, 0xFFEF4444);
+        }
+        draw_text(game, SCREEN_W / 2, SCREEN_H / 2 + 24, "PRESS R TO RESTART", 3, 0xFFE5E7EB);
+        return;
+    }
+
+    draw_rect(game, 16, 16, 184, 18, 0xFF111827);
+    int hp_w = (game->player.hp * 180) / 100;
+    uint32_t hp_col = (game->player.hp > 35) ? 0xFF22C55E : 0xFFEF4444;
+    draw_rect(game, 18, 18, hp_w, 14, hp_col);
+
+    draw_rect(game, 16, 40, 184, 14, 0xFF111827);
+    int ammo_clamped = game->player.ammo > 40 ? 40 : game->player.ammo;
+    int ammo_w = (ammo_clamped * 180) / 40;
+    draw_rect(game, 18, 42, ammo_w, 10, 0xFFF59E0B);
+}
 static void render_raycast_3d(Game *game) {
     const int half_h = SCREEN_H / 2;
 
@@ -309,8 +533,12 @@ static void render_raycast_3d(Game *game) {
 
             if (map_x < 0 || map_x >= MAP_W || map_y < 0 || map_y >= MAP_H) {
                 hit = 1;
-            } else if (game->map[map_y * MAP_W + map_x] > 0) {
-                hit = game->map[map_y * MAP_W + map_x];
+            } else {
+                int idx = map_y * MAP_W + map_x;
+                int cell = game->map[idx];
+                if (cell > 0 && !(cell == 3 && game->door_open[idx])) {
+                    hit = cell;
+                }
             }
         }
 
@@ -358,7 +586,6 @@ static void render_raycast_3d(Game *game) {
         }
     }
 
-    /* Render depth-sorted sprites (farthest first) */
     int order[MAX_SPRITES];
     float dists[MAX_SPRITES];
     for (int i = 0; i < game->sprite_count; i++) {
@@ -421,13 +648,11 @@ static void render_raycast_3d(Game *game) {
         }
     }
 
-    /* Center crosshair */
     for (int d = -6; d <= 6; d++) {
         put_pixel(game, SCREEN_W / 2 + d, half_h, 0xFFE5E7EB);
         put_pixel(game, SCREEN_W / 2, half_h + d, 0xFFE5E7EB);
     }
 
-    /* First-person weapon viewmodel with walk bob and recoil */
     int bob_x = (int)(cosf(game->player.bob_phase * 0.5f) * 10.0f);
     int bob_y = (int)(fabsf(sinf(game->player.bob_phase)) * 8.0f);
     int recoil_y = (int)(game->player.recoil * 22.0f);
@@ -442,6 +667,15 @@ static void render_raycast_3d(Game *game) {
     if (game->player.recoil > 0.55f) {
         draw_rect(game, gun_x + 22, gun_y - 24, 46, 24, 0xFFFACC15);
     }
+
+    if (game->player.damage_flash > 0.05f) {
+        draw_rect(game, 0, 0, SCREEN_W, 10, 0xFFEF4444);
+        draw_rect(game, 0, SCREEN_H - 10, SCREEN_W, 10, 0xFFEF4444);
+        draw_rect(game, 0, 0, 10, SCREEN_H, 0xFFEF4444);
+        draw_rect(game, SCREEN_W - 10, 0, 10, SCREEN_H, 0xFFEF4444);
+    }
+
+    render_hud(game);
 }
 
 static void render_debug_2d(Game *game) {
@@ -455,8 +689,12 @@ static void render_debug_2d(Game *game) {
 
     for (int gy = 0; gy < MAP_H; gy++) {
         for (int gx = 0; gx < MAP_W; gx++) {
-            int cell = game->map[gy * MAP_W + gx];
-            uint32_t color = (cell == 0) ? 0xFF23272F : (cell == 2 ? 0xFF9B4444 : 0xFF5A6577);
+            int idx = gy * MAP_W + gx;
+            int cell = game->map[idx];
+            uint32_t color = 0xFF23272F;
+            if (cell == 1) color = 0xFF5A6577;
+            else if (cell == 2) color = 0xFF9B4444;
+            else if (cell == 3) color = game->door_open[idx] ? 0xFF2E3A46 : 0xFFEAB308;
             draw_rect(game, ox + gx * tile, oy + gy * tile, tile - 2, tile - 2, color);
         }
     }
